@@ -1,0 +1,82 @@
+diff --git a/src/main/java/com/metallum/render/MetalCommandEncoder.java b/src/main/java/com/metallum/render/MetalCommandEncoder.java
+index ac322ca..f1f5535 100644
+--- a/src/main/java/com/metallum/render/MetalCommandEncoder.java
++++ b/src/main/java/com/metallum/render/MetalCommandEncoder.java
+@@ -14,7 +14,7 @@ import com.mojang.renderpearl.api.textures.GpuTextureView;
+ import io.github.kokodio.metaljvm.metal.*;
+ import io.github.kokodio.metaljvm.objc.AutoreleasePool;
+ import io.github.kokodio.metaljvm.objc.ObjC;
+-import io.github.kokodio.metaljvm.objc.ObjCBlock;
++import io.github.kokodio.metaljvm.metal.MTLCommandBufferStatus;
+ import io.github.kokodio.metaljvm.quartzcore.CAMetalLayer;
+ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+ import net.fabricmc.api.EnvType;
+@@ -27,7 +27,7 @@ import org.jspecify.annotations.Nullable;
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+ import java.util.*;
+-import java.util.concurrent.Semaphore;
++import java.util.concurrent.locks.LockSupport;
+ import java.util.concurrent.TimeUnit;
+ 
+ @Environment(EnvType.CLIENT)
+@@ -36,8 +36,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
+     private final MetalDevice device;
+     private long currentSubmitIndex = MAX_SUBMITS_IN_FLIGHT;
+     private final InFlight[] inFlight = new InFlight[MAX_SUBMITS_IN_FLIGHT];
+-    private final Semaphore[] submitSemaphores = new Semaphore[MAX_SUBMITS_IN_FLIGHT];
+-    private final long[] submitSignalBlocks = new long[MAX_SUBMITS_IN_FLIGHT];
+     private final MetalDestructionQueue destroyQueue = new MetalDestructionQueue(MAX_SUBMITS_IN_FLIGHT);
+     private final MetalTransientMemory transientMemory;
+     private final Map<MetalGpuTexture, Vector4fc> pendingColorClears = new IdentityHashMap<>();
+@@ -59,11 +57,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
+         this.device = device;
+         this.transientMemory = new MetalTransientMemory(device, this);
+         fence = MetalUtilities.nonNil(device.metalDevice().newFence(), "newFence");
+-        for (int slot = 0; slot < MAX_SUBMITS_IN_FLIGHT; slot++) {
+-            Semaphore semaphore = new Semaphore(0);
+-            submitSemaphores[slot] = semaphore;
+-            submitSignalBlocks[slot] = ObjCBlock.withRunnable(semaphore::release);
+-        }
+     }
+ 
+     MTLCommandBuffer commandBuffer() {
+@@ -124,8 +117,6 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
+             endEncoder();
+ 
+             int slot = (int) (currentSubmitIndex % MAX_SUBMITS_IN_FLIGHT);
+-            submitSemaphores[slot].drainPermits();
+-            commandBuffer.addCompletedHandler(submitSignalBlocks[slot]);
+             commandBuffer.commit();
+ 
+             toClose = inFlight[slot];
+@@ -631,15 +622,22 @@ final class MetalCommandEncoder implements CommandEncoderBackend {
+         int slot = (int) (submitIndex % MAX_SUBMITS_IN_FLIGHT);
+         InFlight f = inFlight[slot];
+         if (f != null && f.index == submitIndex) {
+-            Semaphore semaphore = submitSemaphores[slot];
+-            try {
+-                if (!semaphore.tryAcquire(Math.max(timeoutMs, 0L), TimeUnit.MILLISECONDS)) {
++            // No ObjC completion block (upcall): poll the command buffer status instead.
++            // Upcall stubs crash on iOS 26+ JIT26 launchers.
++            long start = System.nanoTime();
++            long timeoutNs = timeoutMs >= Long.MAX_VALUE / 1_000_000L ? Long.MAX_VALUE : Math.max(timeoutMs, 0L) * 1_000_000L;
++            while (true) {
++                MTLCommandBufferStatus status = f.buffer().status();
++                if (status == MTLCommandBufferStatus.Completed || status == MTLCommandBufferStatus.Error) {
++                    return true;
++                }
++                if (timeoutNs != Long.MAX_VALUE && System.nanoTime() - start >= timeoutNs) {
+                     return false;
+                 }
+-                semaphore.release();
+-                return true;
+-            } catch (InterruptedException e) {
+-                throw new IllegalStateException("Render thread interrupted while waiting for Metal submit completion", e);
++                if (Thread.currentThread().isInterrupted()) {
++                    throw new IllegalStateException("Render thread interrupted while waiting for Metal submit completion");
++                }
++                LockSupport.parkNanos(50_000L);
+             }
+         }
+         return true;

@@ -1,0 +1,72 @@
+workflows:
+  amethyst-ios:
+    name: Amethyst iOS (unsigned IPA)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: latest
+      vars:
+        SLIMMED: "1"
+    scripts:
+      - name: Clone Amethyst-iOS
+        script: |
+          git clone --recursive https://github.com/AngelAuraMC/Amethyst-iOS.git amethyst
+      - name: Install build tools
+        script: |
+          brew install make cmake ldid wget
+          brew install --cask temurin@8
+          export JAVA_HOME=$(/usr/libexec/java_home -v 1.8)
+          echo "JAVA_HOME=$JAVA_HOME"
+          $JAVA_HOME/bin/javac -version
+      - name: Inspect iOS JRE 25 for FFM (Foreign Function API) support
+        script: |
+          mkdir -p jre25 && cd jre25
+          curl -fSL -o jre25.zip 'https://assets.angelauramc.dev/openjdk/ios-arm64/jre25-ios-aarch64.zip' || { echo "download failed"; exit 0; }
+          unzip -q jre25.zip || true
+          echo "=== lib files ==="; find . -maxdepth 4 \( -name "*.dylib" -o -name "modules" -o -name release \) | head -50
+          echo "=== libffi present? ==="; find . -iname "*ffi*" | head
+          echo "=== FFM classes in modules image? ==="
+          M=$(find . -name modules -type f | head -1)
+          [ -n "$M" ] && { strings -a "$M" | grep -c "jdk/internal/foreign/abi" ; strings -a "$M" | grep -m5 "foreign/abi/aarch64"; }
+          echo "=== ffi symbols in libjvm/libjava? ==="
+          for f in $(find . -name "libjvm.dylib" -o -name "libjava.dylib"); do echo $f; strings -a $f | grep -m5 -iE "ffi_(call|prep|closure)|upcall|downcall"; done
+          true
+      - name: Build IPA
+        script: |
+          cd amethyst
+          export PATH="$(brew --prefix make)/libexec/gnubin:/opt/homebrew/bin:$PATH"
+          export JAVA_HOME=$(/usr/libexec/java_home -v 1.8)
+          export SLIMMED=1
+          # PLATFORM=2 = iOS. Unsigned IPA, sign it yourself with AltStore/SideStore/Sideloadly
+          gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=2
+          # TrollStore version (auto JIT)
+          gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=2 TROLLSTORE_JIT_ENT=1
+    artifacts:
+      - amethyst/artifacts/*.ipa
+      - amethyst/artifacts/*.tipa
+
+  metallum-no-upcall:
+    name: Metallum (no-upcall patch for iOS)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    scripts:
+      - name: Install JDK 25
+        script: |
+          brew install --cask temurin@25
+          /usr/libexec/java_home -v 25
+      - name: Clone and patch Metallum
+        script: |
+          git clone https://github.com/kokodio/metallum.git metallum
+          cd metallum
+          git apply --check ../metallum-no-upcall.patch
+          git apply ../metallum-no-upcall.patch
+          git diff --stat
+      - name: Build mod jar
+        script: |
+          export JAVA_HOME=$(/usr/libexec/java_home -v 25)
+          cd metallum
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+          ls build/libs
+    artifacts:
+      - metallum/build/libs/*.jar
